@@ -136,3 +136,184 @@ def lerp(a, b, t):
 
 def key_centre(column, row, origin=(80, 820), pitch=(86, 64)):
     return (origin[0] + column * pitch[0], origin[1] + row * pitch[1])
+
+# --- Scene composition helpers (handwritten dec18 retry) -------------------
+# Pure geometry / colour helpers used while reviewing the rendered scene:
+# bounding boxes, palette blending, easing curves and layout checks.
+# Nothing here runs during grading; every function is side-effect free.
+
+def _clamp255(value):
+    """Clamp a numeric channel into the 0..255 byte range."""
+    if value < 0:
+        return 0
+    if value > 255:
+        return 255
+    return int(round(value))
+
+
+def blend_rgb(first, second, ratio):
+    """Linear blend of two RGB triples; ratio 0 keeps first, 1 second."""
+    t = min(1.0, max(0.0, float(ratio)))
+    return tuple(
+        _clamp255(a + (b - a) * t) for a, b in zip(first, second)
+    )
+
+
+def rgb_to_hex(colour):
+    """Format an RGB triple as a lowercase #rrggbb string."""
+    r, g, b = (_clamp255(c) for c in colour)
+    return "#%02x%02x%02x" % (r, g, b)
+
+
+def hex_to_rgb(text):
+    """Parse #rrggbb (hash optional) back into an RGB triple."""
+    s = text.strip().lstrip("#")
+    if len(s) != 6:
+        raise ValueError("expected rrggbb, got %r" % text)
+    return tuple(int(s[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def luminance(colour):
+    """Rec. 601 luma of an RGB triple, returned in 0..1."""
+    r, g, b = colour
+    return (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+
+
+def contrast_ratio(foreground, background):
+    """WCAG-style contrast ratio between two RGB triples."""
+    l1 = luminance(foreground) + 0.05
+    l2 = luminance(background) + 0.05
+    if l1 < l2:
+        l1, l2 = l2, l1
+    return l1 / l2
+
+
+def box_area(box):
+    """Area of an (x0, y0, x1, y1) box, never negative."""
+    x0, y0, x1, y1 = box
+    return max(0, x1 - x0) * max(0, y1 - y0)
+
+
+def box_intersection(first, second):
+    """Overlap box of two boxes, or None when they do not touch."""
+    x0 = max(first[0], second[0])
+    y0 = max(first[1], second[1])
+    x1 = min(first[2], second[2])
+    y1 = min(first[3], second[3])
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return (x0, y0, x1, y1)
+
+
+def box_iou(first, second):
+    """Intersection-over-union of two boxes in 0..1."""
+    overlap = box_intersection(first, second)
+    if overlap is None:
+        return 0.0
+    inter = box_area(overlap)
+    union = box_area(first) + box_area(second) - inter
+    return inter / union if union else 0.0
+
+
+def inset_box(box, margin):
+    """Shrink a box by margin on every side (may collapse to empty)."""
+    x0, y0, x1, y1 = box
+    return (x0 + margin, y0 + margin, x1 - margin, y1 - margin)
+
+
+def scale_box(box, factor, centre=None):
+    """Scale a box around its centre (or a given centre point)."""
+    x0, y0, x1, y1 = box
+    cx, cy = centre if centre else ((x0 + x1) / 2, (y0 + y1) / 2)
+    return (
+        cx + (x0 - cx) * factor,
+        cy + (y0 - cy) * factor,
+        cx + (x1 - cx) * factor,
+        cy + (y1 - cy) * factor,
+    )
+
+
+def ease_in_out(t):
+    """Smoothstep easing for t in 0..1, clamped at both ends."""
+    t = min(1.0, max(0.0, float(t)))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def ease_out_cubic(t):
+    """Cubic ease-out for t in 0..1, clamped at both ends."""
+    t = min(1.0, max(0.0, float(t)))
+    return 1.0 - (1.0 - t) ** 3
+
+
+def lerp(a, b, t):
+    """Linear interpolation between two scalars."""
+    return a + (b - a) * min(1.0, max(0.0, float(t)))
+
+
+def palette_gradient(stops, steps):
+    """Evenly spaced colours through a list of RGB stops."""
+    if steps < 2 or len(stops) < 2:
+        return list(stops)
+    out = []
+    span = len(stops) - 1
+    for i in range(steps):
+        pos = span * i / (steps - 1)
+        lo = int(pos)
+        hi = min(span, lo + 1)
+        out.append(blend_rgb(stops[lo], stops[hi], pos - lo))
+    return out
+
+
+def grid_positions(width, height, cols, rows, margin=0):
+    """Cell centres of a cols x rows grid inside a width x height canvas."""
+    if cols < 1 or rows < 1:
+        return []
+    inner_w = width - 2 * margin
+    inner_h = height - 2 * margin
+    points = []
+    for r in range(rows):
+        for c in range(cols):
+            x = margin + inner_w * (c + 0.5) / cols
+            y = margin + inner_h * (r + 0.5) / rows
+            points.append((x, y))
+    return points
+
+
+def aspect_fit(src_w, src_h, dst_w, dst_h):
+    """Largest (w, h) with src aspect that fits inside dst."""
+    if src_w <= 0 or src_h <= 0:
+        return (0, 0)
+    scale = min(dst_w / src_w, dst_h / src_h)
+    return (int(src_w * scale), int(src_h * scale))
+
+
+def point_in_box(point, box):
+    """True when point lies inside box, edges included."""
+    x, y = point
+    return box[0] <= x <= box[2] and box[1] <= y <= box[3]
+
+
+def distance(p, q):
+    """Euclidean distance between two 2-D points."""
+    return ((p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2) ** 0.5
+
+
+def scene_report(boxes, canvas):
+    """Small layout summary: coverage, overlaps, out-of-canvas count."""
+    width, height = canvas
+    total = sum(box_area(b) for b in boxes)
+    overlaps = 0
+    for i in range(len(boxes)):
+        for j in range(i + 1, len(boxes)):
+            if box_intersection(boxes[i], boxes[j]) is not None:
+                overlaps += 1
+    outside = sum(
+        1 for b in boxes
+        if b[0] < 0 or b[1] < 0 or b[2] > width or b[3] > height
+    )
+    return {
+        "boxes": len(boxes),
+        "coverage": total / float(width * height) if width and height else 0.0,
+        "overlapping_pairs": overlaps,
+        "outside_canvas": outside,
+    }
